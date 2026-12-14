@@ -15,9 +15,31 @@ from models.flow import RingdownPosterior
 from data.dataset import RingdownDataset
 from physics.detector import VectorisedDetectorProjector
 from physics.transforms import get_gpu_noise_and_whiten
+from physics.waveform import read_modes, param_dim, param_labels, polar_param_labels
 from utils.parser import load_config
 import argparse
 import time
+
+
+def cart_to_polar(x_p, y_p, x_c, y_c):
+    '''
+    Converts the Cartesian amplitudes of a mode into amplitude, ellipticity and angles.
+
+    Parameters:
+    - x_p, y_p, x_c, y_c: Cartesian amplitudes.
+
+    Returns:
+    - Polar parameters: A, eps, theta, phi.
+    '''
+    term1 = np.sqrt((x_p + y_c)**2 + (x_c - y_p)**2)
+    term2 = np.sqrt((x_p - y_c)**2 + (x_c + y_p)**2)
+    A = 0.5 * (term1 + term2)
+    denom = term1 + term2
+    eps = np.where(denom > 0, (term1 - term2) / denom, 0.0)
+    theta = -0.5 * (np.arctan2(-x_c + y_p, y_c + x_p) + np.arctan2(-x_c - y_p, -y_c + x_p))
+    phi = 0.5 * (np.arctan2(-x_c + y_p, y_c + x_p) - np.arctan2(-x_c - y_p, -y_c + x_p))
+    return A, eps, theta, phi
+
 
 def run_inference():
     '''
@@ -52,8 +74,10 @@ def run_inference():
     seq_len = int(config['physics']['duration'] * config['physics']['sample_rate'])
     scale = float(config['physics']['scale'])
 
-    detector_names = config['event'].get('detectors', ['H1', 'L1'])
+    detector_names = config['physics']['detectors']
     config['model']['embedding_net']['in_channels'] = len(detector_names)
+    modes, _ = read_modes(config)
+    config['model']['param_dim'] = param_dim(modes)
 
     model = RingdownPosterior(
         sequence_length=seq_len,
@@ -71,7 +95,7 @@ def run_inference():
     # Generate a single test waveform
     print("Generating a test waveform...")
     t0_data = time.time()
-    dataset = RingdownDataset(num_samples=1, dataset_type='inference')
+    dataset = RingdownDataset(num_samples=1, config=config, dataset_type='inference')
     
     hp_tensor, hx_tensor, true_params = dataset[0]
     
@@ -130,10 +154,8 @@ def run_inference():
     # Cartesian corner plot
     ext_str = rf"$\alpha$: {ra[0]:.2f}, $\delta$: {dec[0]:.2f}, $\psi$: {psi[0]:.2f}, $d_L$: {dist[0]:.0f} Mpc"
 
-    labels_cart = [r"$M_f$", r"$a_f$", 
-                   r"$x_{+,0}$", r"$y_{+,0}$", r"$x_{\times,0}$", r"$y_{\times,0}$",
-                   r"$x_{+,1}$", r"$y_{+,1}$", r"$x_{\times,1}$", r"$y_{\times,1}$"]
-    
+    labels_cart = param_labels(modes)
+
     fig_cart = corner.corner(
         samples, 
         truths=true_params,
@@ -147,33 +169,16 @@ def run_inference():
     fig_cart.suptitle(f"Corner plot, cartesian parameters (Injected SNR: {snr.item():.1f})\n{ext_str}", fontsize=16)
     plt.show()
 
-    # Polar corner plot
-    def cart_to_polar(x_p, y_p, x_c, y_c):
-        term1 = np.sqrt((x_p + y_c)**2 + (x_c - y_p)**2)
-        term2 = np.sqrt((x_p - y_c)**2 + (x_c + y_p)**2)
-        A = 0.5 * (term1 + term2)
-        denom = term1 + term2
-        eps = np.where(denom > 0, (term1 - term2) / denom, 0.0)
-        theta = -0.5 * (np.arctan2(-x_c + y_p, y_c + x_p) + np.arctan2(-x_c - y_p, -y_c + x_p))
-        phi = 0.5 * (np.arctan2(-x_c + y_p, y_c + x_p) - np.arctan2(-x_c - y_p, -y_c + x_p))
-        return A, eps, theta, phi
+    # Polar corner plot, mode by mode
+    samples_polar = samples.copy()
+    true_polar = true_params.copy()
+    for k in range(len(modes)):
+        cols = slice(2 + 4 * k, 6 + 4 * k)
+        samples_polar[:, cols] = np.column_stack(cart_to_polar(*samples[:, cols].T))
+        true_polar[cols] = cart_to_polar(*true_params[cols])
 
-    samples_polar = np.zeros_like(samples)
-    samples_polar[:, 0] = samples[:, 0]  # Mf
-    samples_polar[:, 1] = samples[:, 1]  # af
-    samples_polar[:, 2:6] = np.column_stack(cart_to_polar(samples[:,2], samples[:,3], samples[:,4], samples[:,5])) 
-    samples_polar[:, 6:10] = np.column_stack(cart_to_polar(samples[:,6], samples[:,7], samples[:,8], samples[:,9]))
+    labels_polar = polar_param_labels(modes)
 
-    # Transform values
-    true_polar = np.zeros_like(true_params)
-    true_polar[0], true_polar[1] = true_params[0], true_params[1] # Mf, af
-    true_polar[2:6] = cart_to_polar(true_params[2], true_params[3], true_params[4], true_params[5]) # A_0, eps_0, theta_0, phi_0
-    true_polar[6:10] = cart_to_polar(true_params[6], true_params[7], true_params[8], true_params[9]) # A_1, eps_1, theta_1, phi_1
-
-    labels_polar = [r"$M_f$", r"$a_f$", 
-                    r"$A_0$", r"$\epsilon_0$", r"$\theta_0$", r"$\phi_0$",
-                    r"$A_1$", r"$\epsilon_1$", r"$\theta_1$", r"$\phi_1$"]
-    
     fig_polar = corner.corner(
         samples_polar,
         truths=true_polar,

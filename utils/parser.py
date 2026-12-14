@@ -7,10 +7,10 @@ def load_config(config_path="configs/config.yaml"):
     Dynamically resolves relative paths against the project root directory.
 
     Parameters:
-    - config_path: Path to the YAML configuration file (default "configs/config.yaml").
+    - config_path: Path to YAML configuration file (default "configs/config.yaml").
 
     Returns:
-    - A dictionary containing the configuration parameters.
+    - config: dictionary containing configuration parameters.
     """
 
     # Resolve relative path against the project root

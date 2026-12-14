@@ -1,72 +1,159 @@
 import numpy as np
 import qnm
 
-# Conversion factor: Solar mass to seconds (G * M_sun / c^3)
-M_SUN_S = 4.925491025543575e-6 
+# Conversion factor (G * M_sun / c^3)
+M_SUN_S = 4.925491025543575e-6
 
-def generate_ringdown(Mf, af, 
-                      x_p_0, y_p_0, x_c_0, y_c_0, 
-                      x_p_1, y_p_1, x_c_1, y_c_1, 
-                      sample_rate=4096, duration=0.05):
-    """
-    Generates the time-domain ringdown waveform h_+ and h_x 
-    for the (2,2,0) and (2,2,1) modes using Cartesian amplitudes.
-    
+
+def read_modes(config):
+    '''
+    Reads the QNMs of the ringdown model and the prior bounds of their Cartesian amplitudes.
+    Only m >= 0 is accepted.
+
     Parameters:
-    - Mf: Remnant mass in Solar Masses
-    - af: Dimensionless remnant spin (0 to 1)
-    - x_p_0, y_p_0, x_c_0, y_c_0: Cartesian amplitude components for fundamental mode (2,2,0)
-    - x_p_1, y_p_1, x_c_1, y_c_1: Cartesian amplitude components for first overtone (2,2,1)
-    - sample_rate: Detector sampling rate (default 4096)
-    - duration: Length of the ringdown signal to generate in seconds (default 0.05s)
+    - config: Configuration dictionary.
 
     Returns:
-    - t: Time array (seconds)
-    - hp: Plus polarisation strain array
-    - hx: Cross polarisation strain array
-    """
-    
-    t = np.arange(0, duration, 1.0 / sample_rate)
-    t_dim = t / (Mf * M_SUN_S)
-    
-    # Fundamental mode (2, 2, 0), first overtone (2, 2, 1)
-    mode_0 = qnm.modes_cache(s=-2, l=2, m=2, n=0)
-    mode_1 = qnm.modes_cache(s=-2, l=2, m=2, n=1)
-    
-    # Complex dimensionless frequencies
-    omega_complex_0, _, _ = mode_0(a=af)
-    omega_complex_1, _, _ = mode_1(a=af)
-    
-    omega_0 = np.real(omega_complex_0)
-    gamma_0 = -np.imag(omega_complex_0)
-    
-    omega_1 = np.real(omega_complex_1)
-    gamma_1 = -np.imag(omega_complex_1)
-    
-    # Polarisations, fundamental mode (n=0)
-    hp_0 = np.exp(-gamma_0 * t_dim) * (x_p_0 * np.cos(omega_0 * t_dim) + y_p_0 * np.sin(omega_0 * t_dim))
-    hc_0 = np.exp(-gamma_0 * t_dim) * (x_c_0 * np.cos(omega_0 * t_dim) + y_c_0 * np.sin(omega_0 * t_dim))
+    - modes: List of (l, m, n) tuples.
+    - amp_bounds: Array of shape [n_modes, 2] with (amp_min, amp_max) of each mode (units of scale).
+    '''
+    modes, bounds = [], []
+    for entry in config['ringdown']['modes']:
+        l, m, n = int(entry['l']), int(entry['m']), int(entry['n'])
+        if l < 2 or not 0 <= m <= l or n < 0:
+            raise ValueError(f"Invalid mode ({l}, {m}, {n}). Use l >= 2, 0 <= m <= l and n >= 0.")
+        if (l, m, n) in modes:
+            raise ValueError(f"Mode ({l}, {m}, {n}) is listed more than once.")
+        modes.append((l, m, n))
+        bounds.append((float(entry['amp_min']), float(entry['amp_max'])))
+    return modes, np.array(bounds)
 
-    # Polarisations, first overtone (n=1)
-    hp_1 = np.exp(-gamma_1 * t_dim) * (x_p_1 * np.cos(omega_1 * t_dim) + y_p_1 * np.sin(omega_1 * t_dim))
-    hc_1 = np.exp(-gamma_1 * t_dim) * (x_c_1 * np.cos(omega_1 * t_dim) + y_c_1 * np.sin(omega_1 * t_dim))
-    
-    hp = hp_0 + hp_1
-    hx = hc_0 + hc_1
-    
+
+def param_dim(modes):
+    '''
+    Parameters:
+    - modes: List of (l, m, n) tuples.
+
+    Returns:
+    - Number of inferred parameters: Mf, af and four Cartesian amplitudes per mode.
+    '''
+    return 2 + 4 * len(modes)
+
+
+def param_labels(modes):
+    '''
+    Parameters:
+    - modes: List of (l, m, n) tuples.
+
+    Returns:
+    - Parameters plot labels, in order of parameter vector.
+    '''
+    labels = [r"$M_f$", r"$a_f$"]
+    for l, m, n in modes:
+        tag = f"{l}{m}{n}"
+        labels += [rf"$x_{{+,{tag}}}$", rf"$y_{{+,{tag}}}$",
+                   rf"$x_{{\times,{tag}}}$", rf"$y_{{\times,{tag}}}$"]
+    return labels
+
+
+def polar_param_labels(modes):
+    '''
+    Parameters:
+    - modes: List of (l, m, n) tuples.
+
+    Returns:
+    - Parameter plot labels, amplitudes in polar form (A, epsilon, theta, phi).
+    '''
+    labels = [r"$M_f$", r"$a_f$"]
+    for l, m, n in modes:
+        tag = f"{l}{m}{n}"
+        labels += [rf"$A_{{{tag}}}$", rf"$\epsilon_{{{tag}}}$",
+                   rf"$\theta_{{{tag}}}$", rf"$\phi_{{{tag}}}$"]
+    return labels
+
+
+def mode_frequency(l, m, n, af):
+    '''
+    Dimensionless angular frequency and damping rate of a Kerr QNM.
+
+    Parameters:
+    - l, m, n: Mode indices.
+    - af: Dimensionless remnant spin.
+
+    Returns:
+    - omega: Angular frequency (units of 1/Mf).
+    - gamma: Damping rate (units of 1/Mf).
+    '''
+    omega_complex, _, _ = qnm.modes_cache(s=-2, l=l, m=m, n=n)(a=af)
+    return np.real(omega_complex), -np.imag(omega_complex)
+
+
+def sample_ringdown_parameters(priors, amp_bounds, rng):
+    '''
+    Draws the remnant mass, spin and Cartesian amplitudes uniformly within the prior bounds.
+
+    Parameters:
+    - priors: Configuration block with mass_min, mass_max, spin_min, spin_max.
+    - amp_bounds: Array of shape [n_modes, 2] with the amplitude bounds of each mode.
+    - rng: numpy random Generator.
+
+    Returns:
+    - Mf: Remnant mass (solar masses).
+    - af: Dimensionless remnant spin.
+    - amplitudes: Array with (x_p, y_p, x_c, y_c) of each mode (shape [n_modes, 4]).
+    '''
+    Mf = rng.uniform(priors['mass_min'], priors['mass_max'])
+    af = rng.uniform(priors['spin_min'], priors['spin_max'])
+    amplitudes = rng.uniform(amp_bounds[:, 0:1], amp_bounds[:, 1:2], size=(len(amp_bounds), 4))
+    return Mf, af, amplitudes
+
+
+def generate_ringdown(Mf, af, amplitudes, modes, sample_rate=4096, duration=0.05):
+    '''
+    Generates the time-domain ringdown polarisations h+ and hx as a sum of damped sinusoids,
+    one per QNM, with generic Cartesian amplitudes.
+
+    Parameters:
+    - Mf: Remnant mass (solar masses).
+    - af: Dimensionless remnant spin.
+    - amplitudes: Array with (x_p, y_p, x_c, y_c) of each mode (shape [n_modes, 4]).
+    - modes: List of (l, m, n) tuples.
+    - sample_rate: Sampling rate (Hz).
+    - duration: Signal duration (s).
+
+    Returns:
+    - t: Time array (s).
+    - hp, hx: Plus and cross polarisations.
+    '''
+    t = np.arange(int(round(duration * sample_rate))) / sample_rate
+    t_dim = t / (Mf * M_SUN_S)
+
+    hp = np.zeros_like(t)
+    hx = np.zeros_like(t)
+    for (l, m, n), (x_p, y_p, x_c, y_c) in zip(modes, amplitudes):
+        omega, gamma = mode_frequency(l, m, n, af)
+        decay = np.exp(-gamma * t_dim)
+        cos, sin = np.cos(omega * t_dim), np.sin(omega * t_dim)
+        hp += decay * (x_p * cos + y_p * sin)
+        hx += decay * (x_c * cos + y_c * sin)
+
     return t, hp, hx
 
 
 ''' QUICK TEST '''
 
 if __name__ == "__main__":
+    test_config = {'ringdown': {'modes': [
+        {'l': 2, 'm': 2, 'n': 0, 'amp_min': -5.0, 'amp_max': 5.0},
+        {'l': 2, 'm': 2, 'n': 1, 'amp_min': -5.0, 'amp_max': 5.0},
+    ]}}
+    modes, amp_bounds = read_modes(test_config)
+
     # Example: GW250114
-    t, hp, hx = generate_ringdown(
-        Mf=65.0, af=0.7, 
-        x_p_0=1.0, y_p_0=0.5, x_c_0=0.8, y_c_0=-0.2, 
-        x_p_1=0.5, y_p_1=0.2, x_c_1=0.4, y_c_1=-0.1
-    )
-    print(f"Generated {len(t)} data points.")
+    amplitudes = np.array([[1.0, 0.5, 0.8, -0.2],
+                           [0.5, 0.2, 0.4, -0.1]])
+    t, hp, hx = generate_ringdown(Mf=65.0, af=0.7, amplitudes=amplitudes, modes=modes)
+    print(f"Modes: {modes}. Parameters: {param_dim(modes)}. Generated {len(t)} data points.")
     print(f"h_plus preview: {hp[:5]}")
 
     import matplotlib.pyplot as plt
@@ -79,4 +166,3 @@ if __name__ == "__main__":
     plt.legend()
     plt.grid()
     plt.show()
-    

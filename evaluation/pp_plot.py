@@ -15,6 +15,7 @@ from models.flow import RingdownPosterior
 from data.dataset import RingdownDataset
 from physics.transforms import get_gpu_noise_and_whiten
 from physics.detector import VectorisedDetectorProjector
+from physics.waveform import read_modes, param_dim, param_labels
 from utils.parser import load_config
 import argparse
 import time
@@ -56,8 +57,10 @@ def run_pp_analysis():
     seq_len = int(config['physics']['duration'] * config['physics']['sample_rate'])
     scale = float(config['physics']['scale'])
 
-    detector_names = config['event'].get('detectors', ['H1', 'L1'])
+    detector_names = config['physics']['detectors']
     config['model']['embedding_net']['in_channels'] = len(detector_names)
+    modes, _ = read_modes(config)
+    config['model']['param_dim'] = param_dim(modes)
 
     model = RingdownPosterior(
         sequence_length=seq_len,
@@ -75,7 +78,7 @@ def run_pp_analysis():
     # Test dataset
     print(f"Loading test dataset: {num_test_events} waveforms...")
     t0_data = time.time()
-    test_dataset = RingdownDataset(num_samples=num_test_events, dataset_type='test')
+    test_dataset = RingdownDataset(num_samples=num_test_events, config=config, dataset_type='test')
     print(f"Test waveforms loaded in {time.time() - t0_data:.2f} s.")
 
     projector = VectorisedDetectorProjector(
@@ -85,9 +88,7 @@ def run_pp_analysis():
     )
     
     # Target parameter names
-    param_names = [r"$M_f$", r"$a_f$", 
-                   r"$x_{+,0}$", r"$y_{+,0}$", r"$x_{\times,0}$", r"$y_{\times,0}$",
-                   r"$x_{+,1}$", r"$y_{+,1}$", r"$x_{\times,1}$", r"$y_{\times,1}$"]
+    param_names = param_labels(modes)
     num_params = len(param_names)
     
     # Matrix of percentile ranks: shape [num_test_events, num_params]
@@ -184,8 +185,7 @@ def run_pp_analysis():
     plt.plot([0, 1], [0, 1], color='black', linestyle='--', linewidth=1.5) # Diagonal line
 
     # Parameter empirical CDFs
-    colors = ['royalblue', 'forestgreen', 'crimson', 'darkorange', 
-              'purple', 'teal', 'magenta', 'gold', 'brown', 'navy']
+    colors = plt.cm.tab20(np.arange(num_params) % 20)
     for j in range(num_params):
         sorted_percentiles = np.sort(percentiles[:, j])
         
@@ -211,3 +211,4 @@ def run_pp_analysis():
 
 if __name__ == "__main__":
     run_pp_analysis()
+    

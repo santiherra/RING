@@ -5,7 +5,20 @@ physics:
   scale: 1e-21
   detectors: ["H1", "L1"]
 
-# Extrinsic parameters 
+# Ringdown model
+ringdown:
+  modes:
+    - {l: 2, m: 2, n: 0, amp_min: -5.0, amp_max: 5.0}
+    - {l: 2, m: 2, n: 1, amp_min: -5.0, amp_max: 5.0}
+
+# Intrinsic parameters prior boundaries
+priors:
+  mass_min: 50.0
+  mass_max: 100.0
+  spin_min: 0.5
+  spin_max: 0.99
+
+# Extrinsic parameters prior boundaries
 extrinsic_priors:
   ra_min: 0.0
   ra_max: 6.283185307
@@ -24,24 +37,14 @@ event:
   fixed_dec: -0.5
   fixed_psi: 0.8
   fixed_gps: 1420950000.0
-  fixed_distance: 400.0 
-
-# Prior boundaries, intrinsic parameters
-priors:
-  mass_min: 50.0
-  mass_max: 100.0
-  spin_min: 0.5    
-  spin_max: 0.99 
-  amp_min: -5.0
-  amp_max: 5.0
+  fixed_distance: 400.0
 
 # Neural architecture
 model:
-  param_dim: 10
   context_dim: 64
   hidden_features: 128
   num_transforms: 5
-  extrinsic_mlp: 
+  extrinsic_mlp:
     in_features: 5
     hidden_features: [16, 32]
     out_features: 32
@@ -86,7 +89,7 @@ inference:
 
 # Pipeline diagnostics
 diagnostics:
-  compute_snr: true 
+  compute_snr: true
   save_history_data: true
   plot_loss_curve: true
   plot_snr_distribution: true

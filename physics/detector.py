@@ -4,13 +4,12 @@ import bilby
 class VectorisedDetectorProjector:
     def __init__(self, detector_names, sample_rate, duration):
         '''
-        Vectorises Bilby interferometers and static ASDs to avoid CPU/GPU bottlenecks 
-        during training loops.
+        Vectorises Bilby interferometers and static ASDs to avoid CPU/GPU bottlenecks.
 
         Parameters:
-        - detector_names: List of detector names
-        - sample_rate: Sampling rate
-        - duration: Duration of the signal (seconds)
+        - detector_names: List of detector names.
+        - sample_rate: Sampling rate.
+        - duration: Duration of the signal (s).
         '''
         self.detector_names = detector_names
         self.interferometers = []
@@ -42,10 +41,10 @@ class VectorisedDetectorProjector:
         Vectorised computation of antenna patterns and time delays for a batch.
         
         Parameters:
-        - ra: Right ascension (radians)
-        - dec: Declination angle (radians)
-        - psi: Polarisation angle (radians)
-        - gps_time: GPS time (seconds)
+        - ra: Right ascension (rad)
+        - dec: Declination angle (rad)
+        - psi: Polarisation angle (rad)
+        - gps_time: GPS time (s)
 
         Returns:
         - F_plus: Plus-polarisation antenna function (shape: [n_detectors, batch_size])

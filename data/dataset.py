@@ -14,23 +14,23 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 from utils.parser import load_config
-from physics.waveform import generate_ringdown
+from physics.waveform import generate_ringdown, read_modes, sample_ringdown_parameters
 
 class RingdownDataset(Dataset):
     def __init__(self, num_samples, file_path=None, config=None, config_path="configs/config.yaml", dataset_type="train"):
         '''
-        Generates synthetic ringdown waveforms with noise, based on specified physics 
-        parameters and configuration. Stores in an HDF5 file for training, validation, or performance diagnostics, 
-        or generates a single injection for inference of an event.
+        Reads clean ringdown waveforms from an HDF5 file for training, validation or performance
+        diagnostics, or generates a single injection for inference of an event. The modes of the
+        file must match the modes of the configuration.
 
         Parameters:
-        - num_samples: Number of samples to generate in the dataset.
-        - file_path: Optional path to save the dataset HDF5 file. If None, will use default paths based on dataset_type.
+        - num_samples: Number of samples to generate in dataset.
+        - file_path: Optional path to save HDF5 file dataset . If None, will use default paths based on dataset_type.
         - config: Optional configuration dictionary. If None, will load from config_path.
-        - config_path: Path to the YAML configuration file (default: "configs/config.yaml")
+        - config_path: Path to YAML configuration file (default: "configs/config.yaml")
 
         Returns:
-        - Saves the dataset HDF5 file or single injection object with specified parameters and configuration.
+        - Saves dataset HDF5 file or single injection object with specified parameters and configuration.
         '''
 
         self.num_samples = num_samples
@@ -40,7 +40,8 @@ class RingdownDataset(Dataset):
         if config is None:
             config = load_config(config_path)
         self.config = config
-        
+        self.modes, self.amp_bounds = read_modes(config)
+
         if self.dataset_type == "inference":
             self._generate_inference_data()
         else:
@@ -57,37 +58,28 @@ class RingdownDataset(Dataset):
             self.file = None
             with h5py.File(self.file_path, 'r') as f:
                 self.length = len(f['params'])
+                file_modes = f.attrs.get('modes')
+
+            if file_modes is not None:
+                file_modes = [tuple(int(v) for v in mode) for mode in file_modes]
+                if file_modes != self.modes:
+                    raise ValueError(f"The modes in '{self.file_path}' {file_modes} differ "
+                                     f"from the modes in the configuration {self.modes}.")
 
     def _generate_inference_data(self):
         '''
         Generates a single injection for event inference.
         '''
         scale = float(self.config['physics']['scale'])
-        Mf = np.random.uniform(self.config['priors']['mass_min'], self.config['priors']['mass_max'])
-        af = np.random.uniform(self.config['priors']['spin_min'], self.config['priors']['spin_max'])
-        
-        x_p_0 = np.random.uniform(self.config['priors']['amp_min'], self.config['priors']['amp_max']) * scale
-        y_p_0 = np.random.uniform(self.config['priors']['amp_min'], self.config['priors']['amp_max']) * scale
-        x_c_0 = np.random.uniform(self.config['priors']['amp_min'], self.config['priors']['amp_max']) * scale
-        y_c_0 = np.random.uniform(self.config['priors']['amp_min'], self.config['priors']['amp_max']) * scale
-        
-        x_p_1 = np.random.uniform(self.config['priors']['amp_min'], self.config['priors']['amp_max']) * scale
-        y_p_1 = np.random.uniform(self.config['priors']['amp_min'], self.config['priors']['amp_max']) * scale
-        x_c_1 = np.random.uniform(self.config['priors']['amp_min'], self.config['priors']['amp_max']) * scale
-        y_c_1 = np.random.uniform(self.config['priors']['amp_min'], self.config['priors']['amp_max']) * scale
+        rng = np.random.default_rng()
+        Mf, af, amplitudes = sample_ringdown_parameters(self.config['priors'], self.amp_bounds, rng)
 
         _, hp, hx = generate_ringdown(
-            Mf=Mf, af=af, 
-            x_p_0=x_p_0, y_p_0=y_p_0, x_c_0=x_c_0, y_c_0=y_c_0,
-            x_p_1=x_p_1, y_p_1=y_p_1, x_c_1=x_c_1, y_c_1=y_c_1,
+            Mf=Mf, af=af, amplitudes=amplitudes * scale, modes=self.modes,
             sample_rate=self.config['physics']['sample_rate'], duration=self.config['physics']['duration']
         )
 
-        params = np.array([
-            Mf, af, 
-            x_p_0 / scale, y_p_0 / scale, x_c_0 / scale, y_c_0 / scale,
-            x_p_1 / scale, y_p_1 / scale, x_c_1 / scale, y_c_1 / scale
-        ])
+        params = np.concatenate(([Mf, af], amplitudes.ravel()))
 
         self.inf_hp = torch.tensor(hp, dtype=torch.float32)
         self.inf_hx = torch.tensor(hx, dtype=torch.float32)
@@ -109,17 +101,17 @@ class RingdownDataset(Dataset):
         and its corresponding intrinsic parameters.
 
         Parameters:
-        - idx: Index of the sample to generate.
+        - idx: Index of sample to generate.
 
         Returns:
         - Training/validation/testing:
-          - signal_tensor: PyTorch tensor of the noisy ringdown signal (shape: [1, num_samples])
-          - params_tensor: PyTorch tensor of the intrinsic parameters
-                           (shape: [10], containing [Mf, af, C_re_0, C_im_0, C_re_1, C_im_1])
+          - signal_tensor: PyTorch tensor of noisy ringdown signal (shape: [1, num_samples])
+          - params_tensor: PyTorch tensor of intrinsic parameters
+                           (shape: [param_dim], containing [Mf, af, (x_p, y_p, x_c, y_c) of each mode])
         - Inference:
             - inf_hp: plus polarisation waveform tensor (shape: [num_samples])
             - inf_hx: cross polarisation waveform tensor (shape: [num_samples])
-            - inf_params: intrinsic parameters tensor (shape: [10] by default)
+            - inf_params: intrinsic parameters tensor (shape: [param_dim])
         '''
         if self.dataset_type == "inference":
             return self.inf_hp, self.inf_hx, self.inf_params

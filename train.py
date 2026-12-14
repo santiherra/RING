@@ -11,6 +11,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from data.dataloader import get_dataloaders
 from models.flow import RingdownPosterior
 from physics.detector import VectorisedDetectorProjector
+from physics.waveform import read_modes, param_dim
 from utils.parser import load_config
 from physics.transforms import get_gpu_noise_and_whiten
 import argparse
@@ -58,9 +59,12 @@ def train():
     scale = float(config['physics']['scale'])
     seq_len = int(duration * sample_rate)
 
-    detector_names = config['event'].get('detectors', ['H1', 'L1'])
+    detector_names = config['physics']['detectors']
     config['model']['embedding_net']['in_channels'] = len(detector_names)
-    print(f"Detectors in network: {detector_names} \n")
+    modes, _ = read_modes(config)
+    config['model']['param_dim'] = param_dim(modes)
+    print(f"Detectors in network: {detector_names}. Modes: {modes}. "
+          f"Parameters: {config['model']['param_dim']}.\n")
 
     # Initialise the detector projector
     projector = VectorisedDetectorProjector(
@@ -135,7 +139,7 @@ def train():
             for hp_b, hx_b, targets in train_loader:
                 current_batch_size = hp_b.shape[0]
                 
-                # Sample extrinsic parameters for the batch
+                # Sample extrinsic parameters for batch
                 ra = np.random.uniform(ext_priors['ra_min'], ext_priors['ra_max'], current_batch_size)
                 dec = np.random.uniform(ext_priors['dec_min'], ext_priors['dec_max'], current_batch_size)
                 psi = np.random.uniform(ext_priors['psi_min'], ext_priors['psi_max'], current_batch_size)
@@ -151,8 +155,7 @@ def train():
                 time_delays = torch.tensor(t_delays, dtype=torch.float32, device=device).unsqueeze(-1)
                 asd_tensors = torch.tensor(asd_t, dtype=torch.float32, device=device)
                 
-                # Extrinsic context vector: [Batch, 5]
-                # Normalise extrinsic parameters to [0, 1] to prevent gradient explosion
+                # Extrinsic context vector: [Batch, 5]. Normalised to [0, 1].
                 ra_norm = (ra - ext_priors['ra_min']) / (ext_priors['ra_max'] - ext_priors['ra_min'] + 1e-8)
                 dec_norm = (dec - ext_priors['dec_min']) / (ext_priors['dec_max'] - ext_priors['dec_min'] + 1e-8)
                 psi_norm = (psi - ext_priors['psi_min']) / (ext_priors['psi_max'] - ext_priors['psi_min'] + 1e-8)
@@ -181,10 +184,7 @@ def train():
             
             avg_train_loss = train_loss / len(train_loader)
             history_train_loss.append(avg_train_loss)
-            
-            model.eval()
-            val_loss = 0.0
-            
+
             # VALIDATION PHASE
             model.eval()
             val_loss = 0.0
