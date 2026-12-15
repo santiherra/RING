@@ -1,4 +1,3 @@
-from logging import config
 import sys
 import os
 
@@ -16,11 +15,11 @@ def get_dataloaders(num_train=None, num_val=None, batch_size=None, config_path="
     - num_train: Number of training samples (overrides config if provided)
     - num_val: Number of validation samples (overrides config if provided)
     - batch_size: Batch size for DataLoaders (overrides config if provided)
-    - config_path: Path to the YAML configuration file (default: "configs/config.yaml")
+    - config_path: Path to YAML configuration file (default: "configs/config.yaml")
 
     Returns:
-    - train_loader: DataLoader for the training dataset
-    - val_loader: DataLoader for the validation dataset
+    - train_loader: DataLoader for training dataset.
+    - val_loader: DataLoader for validation dataset.
     """
 
     # Load configuration dictionary
@@ -71,9 +70,8 @@ def get_dataloaders(num_train=None, num_val=None, batch_size=None, config_path="
 
 if __name__ == "__main__":
     train_dl, val_dl = get_dataloaders()
-    for hp_b, hx_b, params_b in train_dl:
-        print(f"Batch hp Tensor Shape: {hp_b.shape}") 
-        print(f"Batch hx Tensor Shape: {hx_b.shape}") 
+    for qnm_b, params_b in train_dl:
+        print(f"Batch QNM Tensor Shape: {qnm_b.shape}")
         print(f"Batch Parameters Tensor Shape: {params_b.shape}")
         break
     print("DataLoaders successfully configured via configs/config.yaml.")

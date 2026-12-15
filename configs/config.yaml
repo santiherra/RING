@@ -5,6 +5,12 @@ physics:
   scale: 1e-21
   detectors: ["H1", "L1"]
 
+# Whitening of the segment
+whitening:
+  method: "cholesky"
+  f_min: 20.0        
+  acf_duration: 8.0   
+
 # Ringdown model
 ringdown:
   modes:
@@ -72,8 +78,8 @@ training:
   lr_stage_2: 0.00005
   epoch_switch: 100
   weight_decay: 0.01
-  num_train_samples: 65536
-  num_val_samples: 16384
+  num_train_samples: 32768 # 65536
+  num_val_samples: 8192 # 16384
   save_dir: "saved_models/best_ringdown_model.pth"
   max_runtime_minutes: 120
 

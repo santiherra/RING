@@ -14,8 +14,9 @@ if project_root not in sys.path:
 from models.flow import RingdownPosterior
 from data.dataset import RingdownDataset
 from physics.transforms import get_gpu_noise_and_whiten
-from physics.detector import VectorisedDetectorProjector
-from physics.waveform import read_modes, param_dim, param_labels
+from physics.detector import VectorisedDetectorProjector, segment_times
+from physics.waveform import read_modes, param_dim, param_labels, ringdown_polarisations
+from physics.whitening import Whitener
 from utils.parser import load_config
 import argparse
 import time
@@ -54,11 +55,12 @@ def run_pp_analysis():
     print(f"Running P-P plot analysis on {device}\n")
 
     # Load model
+    sample_rate = config['physics']['sample_rate']
     seq_len = int(config['physics']['duration'] * config['physics']['sample_rate'])
-    scale = float(config['physics']['scale'])
 
     detector_names = config['physics']['detectors']
     config['model']['embedding_net']['in_channels'] = len(detector_names)
+    config['model']['extrinsic_mlp']['in_features'] = 5 + len(detector_names)
     modes, _ = read_modes(config)
     config['model']['param_dim'] = param_dim(modes)
 
@@ -81,11 +83,8 @@ def run_pp_analysis():
     test_dataset = RingdownDataset(num_samples=num_test_events, config=config, dataset_type='test')
     print(f"Test waveforms loaded in {time.time() - t0_data:.2f} s.")
 
-    projector = VectorisedDetectorProjector(
-        detector_names=detector_names,
-        sample_rate=config['physics']['sample_rate'],
-        duration=config['physics']['duration']
-    )
+    projector = VectorisedDetectorProjector(detector_names=detector_names)
+    whitener = Whitener(config, device)
     
     # Target parameter names
     param_names = param_labels(modes)
@@ -111,11 +110,11 @@ def run_pp_analysis():
     print("Evaluating posteriors...\n")
     try:
         for i in range(start_event, num_test_events):
-            hp_tensor, hx_tensor, true_params = test_dataset[i]
-            
-            hp_tensor = hp_tensor.unsqueeze(0).to(device)
-            hx_tensor = hx_tensor.unsqueeze(0).to(device)
-            true_params = true_params.numpy()
+            qnm_tensor, params_tensor = test_dataset[i]
+
+            qnm_tensor = qnm_tensor.unsqueeze(0).to(device)
+            true_params = params_tensor.numpy()
+            params_tensor = params_tensor.unsqueeze(0).to(device)
 
             # Randomise sky location and distance
             ra = np.random.uniform(ext_priors['ra_min'], ext_priors['ra_max'], 1)
@@ -124,26 +123,26 @@ def run_pp_analysis():
             gps = np.random.uniform(ext_priors['gps_min'], ext_priors['gps_max'], 1)
             dist = np.random.uniform(ext_priors['distance_min'], ext_priors['distance_max'], 1)
 
-            F_p, F_c, t_delays, asd_t = projector.project_batch(ra, dec, psi, gps)
+            F_p, F_c, delays = projector.project_batch(ra, dec, psi, gps)
+            tau = segment_times(gps, delays, sample_rate, seq_len)
             
-            F_plus = torch.tensor(F_p, dtype=torch.float32, device=device).unsqueeze(-1)
-            F_cross = torch.tensor(F_c, dtype=torch.float32, device=device).unsqueeze(-1)
-            time_delays = torch.tensor(t_delays, dtype=torch.float32, device=device).unsqueeze(-1)
-            asd_tensors = torch.tensor(asd_t, dtype=torch.float32, device=device)
+            F_plus = torch.tensor(F_p.T, dtype=torch.float32, device=device).unsqueeze(-1)
+            F_cross = torch.tensor(F_c.T, dtype=torch.float32, device=device).unsqueeze(-1)
             
-            # Normalise extrinsic parameters to [0, 1] to prevent gradient explosion
+            # Normalise extrinsic parameters to [0, 1].
             ra_norm = (ra - ext_priors['ra_min']) / (ext_priors['ra_max'] - ext_priors['ra_min'] + 1e-8)
             dec_norm = (dec - ext_priors['dec_min']) / (ext_priors['dec_max'] - ext_priors['dec_min'] + 1e-8)
             psi_norm = (psi - ext_priors['psi_min']) / (ext_priors['psi_max'] - ext_priors['psi_min'] + 1e-8)
             gps_norm = (gps - ext_priors['gps_min']) / (ext_priors['gps_max'] - ext_priors['gps_min'] + 1e-8)
             dist_norm = (dist - ext_priors['distance_min']) / (ext_priors['distance_max'] - ext_priors['distance_min'] + 1e-8)
             
-            extrinsic_params = torch.tensor(np.column_stack((ra_norm, dec_norm, psi_norm, gps_norm, dist_norm)), dtype=torch.float32, device=device)
+            extrinsic_params = torch.tensor(np.column_stack((ra_norm, dec_norm, psi_norm, gps_norm, dist_norm, tau[:, :, 0] * sample_rate)), dtype=torch.float32, device=device)
 
-            signal_tensor, _ = get_gpu_noise_and_whiten(
-                hp_tensor, hx_tensor, F_plus, F_cross, time_delays, asd_tensors, scale, 
-                config['physics']['sample_rate'], config['physics']['duration'], device
-            )
+            # Polarisations evaluated at the sample times of each detector
+            tau = torch.tensor(tau, dtype=torch.float32, device=device)
+            hp_tensor, hx_tensor = ringdown_polarisations(tau, qnm_tensor, params_tensor[:, 2:])
+
+            signal_tensor, _ = get_gpu_noise_and_whiten(hp_tensor, hx_tensor, F_plus, F_cross, whitener)
     
             with torch.no_grad():
                 samples = model.sample(signal_tensor, extrinsic_params, num_samples=num_samples_per_event)
@@ -182,7 +181,7 @@ def run_pp_analysis():
         upper = binom.ppf(1 - (1 - ci) / 2, num_test_events, theoretical_cdf) / num_test_events
         plt.fill_between(theoretical_cdf, lower, upper, color=color, alpha=alpha)
 
-    plt.plot([0, 1], [0, 1], color='black', linestyle='--', linewidth=1.5) # Diagonal line
+    plt.plot([0, 1], [0, 1], color='black', linestyle='--', linewidth=1.5)  # Diagonal line
 
     # Parameter empirical CDFs
     colors = plt.cm.tab20(np.arange(num_params) % 20)
@@ -208,6 +207,9 @@ def run_pp_analysis():
     plt.savefig(pp_path, dpi=300, bbox_inches='tight')
     print(f"P-P Plot successfully saved to: '{pp_path}'")
     plt.show()
+
+
+''' QUICK TEST '''
 
 if __name__ == "__main__":
     run_pp_analysis()

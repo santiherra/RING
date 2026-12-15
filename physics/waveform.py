@@ -1,14 +1,15 @@
 import numpy as np
 import qnm
+import torch
 
 # Conversion factor (G * M_sun / c^3)
 M_SUN_S = 4.925491025543575e-6
 
-
 def read_modes(config):
     '''
     Reads the QNMs of the ringdown model and the prior bounds of their Cartesian amplitudes.
-    Only m >= 0 is accepted.
+    Only m >= 0 is accepted: the mirror mode (l, -m, n) has the same frequency and damping,
+    and is absorbed in the Cartesian amplitudes.
 
     Parameters:
     - config: Configuration dictionary.
@@ -28,7 +29,6 @@ def read_modes(config):
         bounds.append((float(entry['amp_min']), float(entry['amp_max'])))
     return modes, np.array(bounds)
 
-
 def param_dim(modes):
     '''
     Parameters:
@@ -39,14 +39,13 @@ def param_dim(modes):
     '''
     return 2 + 4 * len(modes)
 
-
 def param_labels(modes):
     '''
     Parameters:
     - modes: List of (l, m, n) tuples.
 
     Returns:
-    - Parameters plot labels, in order of parameter vector.
+    - Plot labels of the parameters, in the order of the parameter vector.
     '''
     labels = [r"$M_f$", r"$a_f$"]
     for l, m, n in modes:
@@ -55,14 +54,13 @@ def param_labels(modes):
                    rf"$x_{{\times,{tag}}}$", rf"$y_{{\times,{tag}}}$"]
     return labels
 
-
 def polar_param_labels(modes):
     '''
     Parameters:
     - modes: List of (l, m, n) tuples.
 
     Returns:
-    - Parameter plot labels, amplitudes in polar form (A, epsilon, theta, phi).
+    - Plot labels of the parameters with the amplitudes in polar form (A, epsilon, theta, phi).
     '''
     labels = [r"$M_f$", r"$a_f$"]
     for l, m, n in modes:
@@ -70,7 +68,6 @@ def polar_param_labels(modes):
         labels += [rf"$A_{{{tag}}}$", rf"$\epsilon_{{{tag}}}$",
                    rf"$\theta_{{{tag}}}$", rf"$\phi_{{{tag}}}$"]
     return labels
-
 
 def mode_frequency(l, m, n, af):
     '''
@@ -87,6 +84,19 @@ def mode_frequency(l, m, n, af):
     omega_complex, _, _ = qnm.modes_cache(s=-2, l=l, m=m, n=n)(a=af)
     return np.real(omega_complex), -np.imag(omega_complex)
 
+def qnm_frequencies(Mf, af, modes):
+    '''
+    Angular frequency and damping rate of each QNM of the remnant, in physical units.
+
+    Parameters:
+    - Mf: Remnant mass (solar masses).
+    - af: Dimensionless remnant spin.
+    - modes: List of (l, m, n) tuples.
+
+    Returns:
+    - Array of shape [n_modes, 2] with angular frequency (rad/s) and damping rate (1/s) of each mode.
+    '''
+    return np.array([mode_frequency(l, m, n, af) for l, m, n in modes]) / (Mf * M_SUN_S)
 
 def sample_ringdown_parameters(priors, amp_bounds, rng):
     '''
@@ -100,13 +110,12 @@ def sample_ringdown_parameters(priors, amp_bounds, rng):
     Returns:
     - Mf: Remnant mass (solar masses).
     - af: Dimensionless remnant spin.
-    - amplitudes: Array with (x_p, y_p, x_c, y_c) of each mode (shape [n_modes, 4]).
+    - amplitudes: Array of shape [n_modes, 4] with (x_p, y_p, x_c, y_c) of each mode (units of scale).
     '''
     Mf = rng.uniform(priors['mass_min'], priors['mass_max'])
     af = rng.uniform(priors['spin_min'], priors['spin_max'])
     amplitudes = rng.uniform(amp_bounds[:, 0:1], amp_bounds[:, 1:2], size=(len(amp_bounds), 4))
     return Mf, af, amplitudes
-
 
 def generate_ringdown(Mf, af, amplitudes, modes, sample_rate=4096, duration=0.05):
     '''
@@ -116,28 +125,50 @@ def generate_ringdown(Mf, af, amplitudes, modes, sample_rate=4096, duration=0.05
     Parameters:
     - Mf: Remnant mass (solar masses).
     - af: Dimensionless remnant spin.
-    - amplitudes: Array with (x_p, y_p, x_c, y_c) of each mode (shape [n_modes, 4]).
+    - amplitudes: Array of shape [n_modes, 4] with (x_p, y_p, x_c, y_c) of each mode (strain).
     - modes: List of (l, m, n) tuples.
     - sample_rate: Sampling rate (Hz).
-    - duration: Signal duration (s).
+    - duration: Duration of the signal (s).
 
     Returns:
     - t: Time array (s).
     - hp, hx: Plus and cross polarisations.
     '''
     t = np.arange(int(round(duration * sample_rate))) / sample_rate
-    t_dim = t / (Mf * M_SUN_S)
 
     hp = np.zeros_like(t)
     hx = np.zeros_like(t)
-    for (l, m, n), (x_p, y_p, x_c, y_c) in zip(modes, amplitudes):
-        omega, gamma = mode_frequency(l, m, n, af)
-        decay = np.exp(-gamma * t_dim)
-        cos, sin = np.cos(omega * t_dim), np.sin(omega * t_dim)
+    for (omega, gamma), (x_p, y_p, x_c, y_c) in zip(qnm_frequencies(Mf, af, modes), amplitudes):
+        decay = np.exp(-gamma * t)
+        cos, sin = np.cos(omega * t), np.sin(omega * t)
         hp += decay * (x_p * cos + y_p * sin)
         hx += decay * (x_c * cos + y_c * sin)
 
     return t, hp, hx
+
+def ringdown_polarisations(tau, qnm_freqs, amplitudes):
+    '''
+    Ringdown polarisations h+(tau) and hx(tau) evaluated at arbitrary times after the start time,
+    so that the same waveform is sampled at the times of each detector.
+
+    Parameters:
+    - tau: Times after start (s) (shape: [batch_size, n_det, seq_len]).
+    - qnm_freqs: Angular frequency (rad/s) and damping rate (1/s) of each mode (shape: [batch_size, n_modes, 2]).
+    - amplitudes: (x_p, y_p, x_c, y_c) of each mode (shape: [batch_size, 4 * n_modes]).
+
+    Returns:
+    - hp, hx: Plus and cross polarisations (shape: [batch_size, n_det, seq_len]).
+    '''
+    t = tau.unsqueeze(-1)
+    omega = qnm_freqs[:, None, None, :, 0]
+    gamma = qnm_freqs[:, None, None, :, 1]
+    amp = amplitudes.reshape(amplitudes.shape[0], 1, 1, -1, 4)
+
+    decay = torch.exp(-gamma * t)
+    cos, sin = decay * torch.cos(omega * t), decay * torch.sin(omega * t)
+    hp = torch.sum(amp[..., 0] * cos + amp[..., 1] * sin, dim=-1)
+    hx = torch.sum(amp[..., 2] * cos + amp[..., 3] * sin, dim=-1)
+    return hp, hx
 
 
 ''' QUICK TEST '''
@@ -155,6 +186,13 @@ if __name__ == "__main__":
     t, hp, hx = generate_ringdown(Mf=65.0, af=0.7, amplitudes=amplitudes, modes=modes)
     print(f"Modes: {modes}. Parameters: {param_dim(modes)}. Generated {len(t)} data points.")
     print(f"h_plus preview: {hp[:5]}")
+
+    # The function evaluated on the same times must reproduce the arrays
+    tau = torch.tensor(t, dtype=torch.float64).reshape(1, 1, -1)
+    qnm_freqs = torch.tensor(qnm_frequencies(65.0, 0.7, modes)).unsqueeze(0)
+    hp_f, hx_f = ringdown_polarisations(tau, qnm_freqs, torch.tensor(amplitudes).reshape(1, -1))
+    print(f"Max difference between function and arrays: "
+          f"{max(np.max(np.abs(hp_f[0, 0].numpy() - hp)), np.max(np.abs(hx_f[0, 0].numpy() - hx))):.2e}")
 
     import matplotlib.pyplot as plt
     plt.figure(figsize=(10, 4))
