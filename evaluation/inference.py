@@ -12,14 +12,15 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 from models.flow import RingdownPosterior
-from data.dataset import RingdownDataset
-from physics.detector import VectorisedDetectorProjector, segment_times
+from data.events import EventSet, NONE, REFERENCE, EXACT
 from physics.transforms import get_gpu_noise_and_whiten
-from physics.waveform import read_modes, param_dim, param_labels, polar_param_labels, ringdown_polarisations
+from physics.waveform import read_modes, param_dim, param_labels, polar_param_labels
 from physics.whitening import Whitener
 from utils.parser import load_config
 import argparse
 import time
+
+TYPE_NAMES = {NONE: 'none', REFERENCE: 'reference', EXACT: 'exact'}
 
 def cart_to_polar(x_p, y_p, x_c, y_c):
     '''
@@ -40,10 +41,25 @@ def cart_to_polar(x_p, y_p, x_c, y_c):
     phi = 0.5 * (np.arctan2(-x_c + y_p, y_c + x_p) - np.arctan2(-x_c - y_p, -y_c + x_p))
     return A, eps, theta, phi
 
+def overplot_truths(fig, truths, truth_type, out_of_prior):
+    '''
+    Draws the "true" values of the parameters on a corner plot: exact in red.
+
+    Parameters:
+    - fig: Corner figure.
+    - truths: Truth labels each parameter.
+    - truth_type: Type each truth label (NONE, REFERENCE or EXACT).
+    - out_of_prior: boolean indicating if truth label lies outside prior.
+    '''
+    for color, mask in (('red', (truth_type == EXACT) & ~out_of_prior),
+                        ('purple', (truth_type == REFERENCE) & ~out_of_prior),
+                        ('black', (truth_type > NONE) & out_of_prior)):
+        if mask.any():
+            corner.overplot_lines(fig, [value if keep else None for value, keep in zip(truths, mask)], color=color)
 
 def run_inference():
     '''
-    Loads a trained RingdownPosterior model and performs inference on a single test waveform.
+    Loads a trained RingdownPosterior model and performs inference on a single event, injection or file.
     Generates posterior samples and plots the results against the true parameters.
     '''
 
@@ -70,7 +86,7 @@ def run_inference():
         
     print(f"Loading model on {device} from {save_path}...")
 
-    # Load the trained network using the architecture settings from config
+    # Load trained network using architecture settings from config
     sample_rate = config['physics']['sample_rate']
     seq_len = int(config['physics']['duration'] * config['physics']['sample_rate'])
 
@@ -93,54 +109,47 @@ def run_inference():
         
     model.eval()
 
-    # Generate a single test waveform
-    print("Generating a test waveform...")
+    # Single event. Extrinsic parameters from the event block if not stored in file
     t0_data = time.time()
-    dataset = RingdownDataset(num_samples=1, config=config, dataset_type='inference')
-    
-    qnm_tensor, params_tensor = dataset[0]
+    inference_cfg = config['inference']
+    source = inference_cfg.get('source', 'injection')
+    reference_fit = inference_cfg.get('reference_fit', True)
+    if source == 'injection':
+        generator = inference_cfg.get('generator', 'qnm')
+        parameters = inference_cfg.get('parameters', 'fixed')
+        print(f"Generating a {generator.upper()} injection with {parameters} parameters...")
+        index = 0
+        events = EventSet(config, device, generator=generator, parameters=parameters,
+                          fallback='fixed', reference_fit=reference_fit)
+    elif source == 'file':
+        index = inference_cfg.get('index', 0)
+        inference_file = os.path.join(project_root, inference_cfg['file'])
+        print(f"Loading event {index} from '{inference_file}'...")
+        events = EventSet(config, device, file_path=inference_file, fallback='fixed', reference_fit=reference_fit)
+    else:
+        raise ValueError(f"Unknown inference source '{source}'. Use 'injection' or 'file'.")
 
-    qnm_tensor = qnm_tensor.unsqueeze(0).to(device)
-    params_tensor = params_tensor.unsqueeze(0).to(device)
-    true_params = params_tensor[0].cpu().numpy()
-
-    # Load projector and target event parameters
-    projector = VectorisedDetectorProjector(detector_names=detector_names)
-    whitener = Whitener(config, device)
-
-    ra = np.array([config['event']['fixed_ra']])
-    dec = np.array([config['event']['fixed_dec']])
-    psi = np.array([config['event']['fixed_psi']])
-    gps = np.array([config['event']['fixed_gps']])
-    dist = np.array([config['event']['fixed_distance']])
-
-    F_p, F_c, delays = projector.project_batch(ra, dec, psi, gps)
-    tau = segment_times(gps, delays, sample_rate, seq_len)
-
-    F_plus = torch.tensor(F_p.T, dtype=torch.float32, device=device).unsqueeze(-1)
-    F_cross = torch.tensor(F_c.T, dtype=torch.float32, device=device).unsqueeze(-1)
+    event = events.event(index)
+    truths = events.truths[index]
+    truth_type = events.truth_type[index]
+    out_of_prior = events.out_of_prior[index]
+    ra, dec, psi, gps, dist = event['extrinsic']
 
     for i, name in enumerate(detector_names):
-        print(f"{name}: start time t0 {delays[i, 0] * 1e3:+.4f} ms, first sample "
-              f"{tau[0, i, 0] * sample_rate:.3f} samples after it")
-    
-    # Normalise extrinsic parameters to [0, 1].
-    ext_priors = config['extrinsic_priors']
-    ra_norm = (ra - ext_priors['ra_min']) / (ext_priors['ra_max'] - ext_priors['ra_min'] + 1e-8)
-    dec_norm = (dec - ext_priors['dec_min']) / (ext_priors['dec_max'] - ext_priors['dec_min'] + 1e-8)
-    psi_norm = (psi - ext_priors['psi_min']) / (ext_priors['psi_max'] - ext_priors['psi_min'] + 1e-8)
-    gps_norm = (gps - ext_priors['gps_min']) / (ext_priors['gps_max'] - ext_priors['gps_min'] + 1e-8)
-    dist_norm = (dist - ext_priors['distance_min']) / (ext_priors['distance_max'] - ext_priors['distance_min'] + 1e-8)
-    
-    extrinsic_params = torch.tensor(np.column_stack((ra_norm, dec_norm, psi_norm, gps_norm, dist_norm, tau[:, :, 0] * sample_rate)), dtype=torch.float32, device=device)
+        print(f"{name}: start time t0 {event['delays'][i] * 1e3:+.4f} ms, first sample "
+              f"{event['first_sample'][i]:.3f} samples after it")
 
-    # Polarisations evaluated at sample times of each detector
-    tau = torch.tensor(tau, dtype=torch.float32, device=device)
-    hp_tensor, hx_tensor = ringdown_polarisations(tau, qnm_tensor, params_tensor[:, 2:])
-
-    signal_tensor, snr = get_gpu_noise_and_whiten(hp_tensor, hx_tensor, F_plus, F_cross, whitener)
+    whitener = Whitener(config, device)
+    signal_tensor, snr = get_gpu_noise_and_whiten(event['hp'], event['hx'], event['F_plus'], event['F_cross'], whitener)
 
     print(f"Test waveform generated in {time.time() - t0_data:.2f} s. True optimal SNR: {snr.item():.2f}")
+
+    labels_cart = param_labels(modes)
+    print("Truths:")
+    for name, value, kind, outside in zip(labels_cart, truths, truth_type, out_of_prior):
+        print(f"  {name.strip('$')}: {value:.4f} ({TYPE_NAMES[kind]}{', out of prior' if outside else ''})")
+    if events.residual is not None:
+        print(f"Reference fit: relative residual {events.residual[index]:.2e}")
 
     # Generate posterior samples
     print("Running statistical inference...")
@@ -148,7 +157,7 @@ def run_inference():
 
     t0_inf = time.time()
     with torch.no_grad():
-        samples = model.sample(signal_tensor, extrinsic_params, num_samples=num_samples)
+        samples = model.sample(signal_tensor, event['context'], num_samples=num_samples)
     print(f"Generated {num_samples} posterior samples in {time.time() - t0_inf:.2f} s.")
 
     samples = samples.squeeze(0).cpu().numpy()
@@ -156,41 +165,44 @@ def run_inference():
     # Cartesian corner plot
     ext_str = rf"$\alpha$: {ra[0]:.2f}, $\delta$: {dec[0]:.2f}, $\psi$: {psi[0]:.2f}, $d_L$: {dist[0]:.0f} Mpc"
 
-    labels_cart = param_labels(modes)
-
     fig_cart = corner.corner(
-        samples, 
-        truths=true_params,
+        samples,
         labels=labels_cart,
         quantiles=[0.16, 0.5, 0.84],
         show_titles=True,
         title_kwargs={"fontsize": 11},
         color='royalblue',
-        truth_color='red'
     )
+    overplot_truths(fig_cart, truths, truth_type, out_of_prior)
     fig_cart.suptitle(f"Corner plot, cartesian parameters (Injected SNR: {snr.item():.1f})\n{ext_str}", fontsize=16)
     plt.show()
 
-    # Polar corner plot, mode by mode
+    # Polar corner plot
     samples_polar = samples.copy()
-    true_polar = true_params.copy()
+    truths_polar = truths.copy()
+    type_polar = truth_type.copy()
+    out_polar = out_of_prior.copy()
     for k in range(len(modes)):
         cols = slice(2 + 4 * k, 6 + 4 * k)
         samples_polar[:, cols] = np.column_stack(cart_to_polar(*samples[:, cols].T))
-        true_polar[cols] = cart_to_polar(*true_params[cols])
+        if np.all(truth_type[cols] > NONE):
+            truths_polar[cols] = cart_to_polar(*truths[cols])
+            type_polar[cols] = truth_type[cols].min()
+            out_polar[cols] = out_of_prior[cols].any()
+        else:
+            type_polar[cols] = NONE
 
     labels_polar = polar_param_labels(modes)
 
     fig_polar = corner.corner(
         samples_polar,
-        truths=true_polar,
         labels=labels_polar,
         quantiles=[0.16, 0.5, 0.84],
         show_titles=True,
         title_kwargs={"fontsize": 11},
         color='seagreen',
-        truth_color='red'
     )
+    overplot_truths(fig_polar, truths_polar, type_polar, out_polar)
     fig_polar.suptitle(f"Corner plot, polar parameters (Injected SNR: {snr.item():.1f})\n{ext_str}", fontsize=16)
     plt.show()
 

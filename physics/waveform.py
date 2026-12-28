@@ -8,7 +8,7 @@ M_SUN_S = 4.925491025543575e-6
 def read_modes(config):
     '''
     Reads the QNMs of the ringdown model and the prior bounds of their Cartesian amplitudes.
-    Only m >= 0 is accepted: the mirror mode (l, -m, n) has the same frequency and damping,
+    Only non-negative m is accepted: the mirror mode (l, -m, n) has the same frequency and damping,
     and is absorbed in the Cartesian amplitudes.
 
     Parameters:
@@ -170,6 +170,32 @@ def ringdown_polarisations(tau, qnm_freqs, amplitudes):
     hx = torch.sum(amp[..., 2] * cos + amp[..., 3] * sin, dim=-1)
     return hp, hx
 
+def fit_amplitudes(tau, hp, hx, qnm_freqs):
+    '''
+    Fits the Cartesian amplitudes of the QNMs at the start time, by linear least squares on the polarisations
+    with fixed angular frequencies and damping rates.
+
+    Parameters:
+    - tau: Times after start time (s) (shape: [n_samples]).
+    - hp, hx: Plus and cross polarisations at sample times (shape: [n_samples]).
+    - qnm_freqs: Angular frequency (rad/s) and damping rate (1/s) of each mode (shape: [n_modes, 2]).
+
+    Returns:
+    - amplitudes: (x_p, y_p, x_c, y_c) of each mode (shape: [4 * n_modes]).
+    - residual: Norm of residual relative to norm of polarisations.
+    '''
+    t = np.asarray(tau, dtype=np.float64)[:, None]
+    omega, gamma = qnm_freqs[:, 0], qnm_freqs[:, 1]
+    decay = np.exp(-gamma * t)
+    basis = np.concatenate((decay * np.cos(omega * t), decay * np.sin(omega * t)), axis=1)
+    data = np.column_stack((hp, hx))
+
+    coeffs = np.linalg.lstsq(basis, data, rcond=None)[0]
+    n_modes = len(qnm_freqs)
+    amplitudes = np.column_stack((coeffs[:n_modes, 0], coeffs[n_modes:, 0], coeffs[:n_modes, 1], coeffs[n_modes:, 1]))
+    residual = np.linalg.norm(data - basis @ coeffs) / np.linalg.norm(data)
+    return amplitudes.ravel(), residual
+
 
 ''' QUICK TEST '''
 
@@ -187,17 +213,26 @@ if __name__ == "__main__":
     print(f"Modes: {modes}. Parameters: {param_dim(modes)}. Generated {len(t)} data points.")
     print(f"h_plus preview: {hp[:5]}")
 
-    # The function evaluated on the same times must reproduce the arrays
+    # Function evaluated on same times 
     tau = torch.tensor(t, dtype=torch.float64).reshape(1, 1, -1)
     qnm_freqs = torch.tensor(qnm_frequencies(65.0, 0.7, modes)).unsqueeze(0)
     hp_f, hx_f = ringdown_polarisations(tau, qnm_freqs, torch.tensor(amplitudes).reshape(1, -1))
     print(f"Max difference between function and arrays: "
           f"{max(np.max(np.abs(hp_f[0, 0].numpy() - hp)), np.max(np.abs(hx_f[0, 0].numpy() - hx))):.2e}")
 
+    # Least squares on the polarisations
+    fitted, residual = fit_amplitudes(t, hp, hx, qnm_frequencies(65.0, 0.7, modes))
+    print(f"Max error of the fitted amplitudes: {np.max(np.abs(fitted - amplitudes.ravel())):.2e}. "
+          f"Relative residual: {residual:.2e}")
+
+    t, hp_fit, hx_fit = generate_ringdown(Mf=65.0, af=0.7, amplitudes=fitted.reshape(-1, 4), modes=modes)
+
     import matplotlib.pyplot as plt
     plt.figure(figsize=(10, 4))
-    plt.plot(t, hp, label='h_plus')
-    plt.plot(t, hx, label='h_cross')
+    plt.plot(t, hp, label=r'$h_{\plus}$')
+    plt.plot(t, hx, label=r'$h_{\times}$')
+    plt.plot(t, hp_fit, '--', label='Fit')
+    plt.plot(t, hx_fit, '--')
     plt.xlabel('Time (s)')
     plt.ylabel('Strain')
     plt.title('Ringdown Waveform')

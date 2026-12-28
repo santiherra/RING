@@ -44,6 +44,10 @@ def generate_hdf5_dataset(output_file, num_samples, config):
     with h5py.File(output_file, 'w') as f:
         f.create_dataset('params', data=params.astype(np.float32))
         f.create_dataset('qnm', data=qnm_freqs)
+        f.attrs['format_version'] = 1
+        f.attrs['source'] = 'ring'
+        f.attrs['representation'] = 'qnm'
+        f.attrs['sample_rate'] = config['physics']['sample_rate']
         f.attrs['modes'] = np.array(modes)
 
     print(f"Dataset generated in {time.time() - t0:.2f} s.\n")

@@ -12,14 +12,56 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)    
 
 from models.flow import RingdownPosterior
-from data.dataset import RingdownDataset
+from data.events import EventSet, NONE, REFERENCE, EXACT
 from physics.transforms import get_gpu_noise_and_whiten
-from physics.detector import VectorisedDetectorProjector, segment_times
-from physics.waveform import read_modes, param_dim, param_labels, ringdown_polarisations
+from physics.waveform import read_modes, param_dim, param_labels
 from physics.whitening import Whitener
 from utils.parser import load_config
 import argparse
 import time
+
+def plot_pp(percentiles, valid, param_names, columns, title, path):
+    '''
+    Generates a P-P plot of a set of parameters, each one over the events with a valid truth.
+
+    Parameters:
+    - percentiles: Percentile of truth label in posterior of each event (shape: [num_events, num_params]).
+    - valid: Events with valid truth label for each parameter (shape: [num_events, num_params]).
+    - param_names: Plot labels of parameters.
+    - columns: Indices of parameters to plot.
+    - title: Plot title.
+    - path: Path to saved figure.
+    '''
+    n_min = int(min(valid[:, j].sum() for j in columns))
+    plt.figure(figsize=(8, 8))
+
+    # Confidence intervals for 1-sigma, 2-sigma, and 3-sigma, for smallest number of events
+    theoretical_cdf = np.linspace(0, 1, n_min)
+    for ci, alpha, color in zip([0.68, 0.95, 0.997], [0.3, 0.2, 0.1], ['gray', 'lightgray', 'whitesmoke']):
+        lower = binom.ppf((1 - ci) / 2, n_min, theoretical_cdf) / n_min
+        upper = binom.ppf(1 - (1 - ci) / 2, n_min, theoretical_cdf) / n_min
+        plt.fill_between(theoretical_cdf, lower, upper, color=color, alpha=alpha)
+
+    # Calibration line
+    plt.plot([0, 1], [0, 1], color='black', linestyle='--', linewidth=1.5)
+
+    # Parameter empirical CDFs, with Kolmogorov-Smirnov against Uniform(0,1) distribution
+    colors = plt.cm.tab20(np.arange(len(param_names)) % 20)
+    for j in columns:
+        sorted_percentiles = np.sort(percentiles[valid[:, j], j])
+        p_val = ks_1samp(sorted_percentiles, uniform(0, 1).cdf).pvalue
+        plt.plot(np.linspace(0, 1, len(sorted_percentiles)), sorted_percentiles,
+                 label=f"{param_names[j]} (p={p_val:.3f})", color=colors[j], linewidth=1.8)
+
+    plt.xlabel('p')
+    plt.ylabel('CDF(p)')
+    plt.title(rf'{title} ($N \geq {n_min}$ Test Events)')
+    plt.xlim([0, 1])
+    plt.ylim([0, 1])
+    plt.legend(loc='upper left', fontsize=9)
+
+    plt.savefig(path, dpi=300, bbox_inches='tight')
+    print(f"P-P Plot successfully saved to: '{path}'")
 
 def run_pp_analysis():
     '''
@@ -36,9 +78,9 @@ def run_pp_analysis():
     config = load_config(config_path)
 
     pp_config = config.get('diagnostics', {}).get('pp_plot', {})
-    num_test_events = pp_config.get('num_test_events', 1000)
     num_samples_per_event = pp_config.get('num_samples_per_event', 10000)
-    ext_priors = config['extrinsic_priors']
+    min_events = pp_config.get('min_events', 750)
+    test_file = os.path.join(project_root, pp_config['file'])
     
     save_path = os.path.join(project_root, config['training']['save_dir'])
     diagnostics_dir = os.path.join(project_root, "diagnostics")
@@ -55,7 +97,6 @@ def run_pp_analysis():
     print(f"Running P-P plot analysis on {device}\n")
 
     # Load model
-    sample_rate = config['physics']['sample_rate']
     seq_len = int(config['physics']['duration'] * config['physics']['sample_rate'])
 
     detector_names = config['physics']['detectors']
@@ -78,12 +119,13 @@ def run_pp_analysis():
     model.eval()
 
     # Test dataset
-    print(f"Loading test dataset: {num_test_events} waveforms...")
+    print(f"Loading test dataset: {test_file} waveforms...")
     t0_data = time.time()
-    test_dataset = RingdownDataset(num_samples=num_test_events, config=config, dataset_type='test')
-    print(f"Test waveforms loaded in {time.time() - t0_data:.2f} s.")
+    events = EventSet(config, device, file_path=test_file, fallback='prior',
+                      reference_fit=pp_config.get('reference_fit', True))
+    num_test_events = min(pp_config.get('num_test_events', 1000), len(events))
+    print(f"{num_test_events} test events ('{events.representation}') loaded in {time.time() - t0_data:.2f} s.")
 
-    projector = VectorisedDetectorProjector(detector_names=detector_names)
     whitener = Whitener(config, device)
     
     # Target parameter names
@@ -96,11 +138,14 @@ def run_pp_analysis():
     start_event = 0
 
     if os.path.exists(checkpoint_path):
-        print(f"Found checkpoint. Resuming P-P plot...")
-        chkpt = np.load(checkpoint_path)
-        percentiles = chkpt['percentiles']
-        start_event = chkpt['last_event'] + 1
-        print(f"Resuming from event [{start_event + 1}/{num_test_events}]...")
+        checkpoint = np.load(checkpoint_path)
+        if 'file' in checkpoint and str(checkpoint['file']) == test_file and checkpoint['percentiles'].shape == percentiles.shape:
+            print(f"Found checkpoint. Resuming P-P plot...")
+            percentiles = checkpoint['percentiles']
+            start_event = checkpoint['last_event'] + 1
+            print(f"Resuming from event [{start_event + 1}/{num_test_events}]...")
+        else:
+            print("Found a checkpoint of another test file. Starting from the first event...")
 
     max_runtime = pp_config.get('max_runtime_minutes', float('inf')) * 60
     global_start_time = time.time()
@@ -110,49 +155,16 @@ def run_pp_analysis():
     print("Evaluating posteriors...\n")
     try:
         for i in range(start_event, num_test_events):
-            qnm_tensor, params_tensor = test_dataset[i]
-
-            qnm_tensor = qnm_tensor.unsqueeze(0).to(device)
-            true_params = params_tensor.numpy()
-            params_tensor = params_tensor.unsqueeze(0).to(device)
-
-            # Randomise sky location and distance
-            ra = np.random.uniform(ext_priors['ra_min'], ext_priors['ra_max'], 1)
-            dec = np.random.uniform(ext_priors['dec_min'], ext_priors['dec_max'], 1)
-            psi = np.random.uniform(ext_priors['psi_min'], ext_priors['psi_max'], 1)
-            gps = np.random.uniform(ext_priors['gps_min'], ext_priors['gps_max'], 1)
-            dist = np.random.uniform(ext_priors['distance_min'], ext_priors['distance_max'], 1)
-
-            F_p, F_c, delays = projector.project_batch(ra, dec, psi, gps)
-            tau = segment_times(gps, delays, sample_rate, seq_len)
-            
-            F_plus = torch.tensor(F_p.T, dtype=torch.float32, device=device).unsqueeze(-1)
-            F_cross = torch.tensor(F_c.T, dtype=torch.float32, device=device).unsqueeze(-1)
-            
-            # Normalise extrinsic parameters to [0, 1].
-            ra_norm = (ra - ext_priors['ra_min']) / (ext_priors['ra_max'] - ext_priors['ra_min'] + 1e-8)
-            dec_norm = (dec - ext_priors['dec_min']) / (ext_priors['dec_max'] - ext_priors['dec_min'] + 1e-8)
-            psi_norm = (psi - ext_priors['psi_min']) / (ext_priors['psi_max'] - ext_priors['psi_min'] + 1e-8)
-            gps_norm = (gps - ext_priors['gps_min']) / (ext_priors['gps_max'] - ext_priors['gps_min'] + 1e-8)
-            dist_norm = (dist - ext_priors['distance_min']) / (ext_priors['distance_max'] - ext_priors['distance_min'] + 1e-8)
-            
-            extrinsic_params = torch.tensor(np.column_stack((ra_norm, dec_norm, psi_norm, gps_norm, dist_norm, tau[:, :, 0] * sample_rate)), dtype=torch.float32, device=device)
-
-            # Polarisations evaluated at the sample times of each detector
-            tau = torch.tensor(tau, dtype=torch.float32, device=device)
-            hp_tensor, hx_tensor = ringdown_polarisations(tau, qnm_tensor, params_tensor[:, 2:])
-
-            signal_tensor, _ = get_gpu_noise_and_whiten(hp_tensor, hx_tensor, F_plus, F_cross, whitener)
+            event = events.event(i)
+            signal_tensor, _ = get_gpu_noise_and_whiten(event['hp'], event['hx'], event['F_plus'], event['F_cross'], whitener)
     
             with torch.no_grad():
-                samples = model.sample(signal_tensor, extrinsic_params, num_samples=num_samples_per_event)
+                samples = model.sample(signal_tensor, event['context'], num_samples=num_samples_per_event)
                 samples = samples.squeeze(0).cpu().numpy()
     
-            for j in range(num_params):
-                rank = np.sum(samples[:, j] <= true_params[j]) / num_samples_per_event
-                percentiles[i, j] = rank
-            
-            np.savez(checkpoint_path, percentiles=percentiles, last_event=i)
+            percentiles[i] = np.mean(samples <= events.truths[i], axis=0)
+
+            np.savez(checkpoint_path, percentiles=percentiles, last_event=i, file=test_file)
     
             if (i + 1) % 20 == 0 or (i + 1) == num_test_events:
                 elapsed_batch = time.time() - batch_start_time
@@ -169,43 +181,40 @@ def run_pp_analysis():
         print("\nWARNING: P-P plot evaluation interrupted. Progress saved to checkpoint.")
         sys.exit(0)
 
+    # Valid truths: exact or reference, within prior
+    truth_type = events.truth_type[:num_test_events]
+    out_of_prior = events.out_of_prior[:num_test_events]
+    valid = (truth_type > NONE) & ~out_of_prior
+    exact = valid & (truth_type == EXACT)
+    reference = valid & (truth_type == REFERENCE)
+
+    print("\nTruths per parameter: exact , reference , none , out of prior")
+    for j, name in enumerate(param_names):
+        print(f"  {name.strip('$')}: {exact[:, j].sum()} / {reference[:, j].sum()} / "
+              f"{(truth_type[:, j] == NONE).sum()} / {out_of_prior[:, j].sum()}")
+    if events.residual is not None:
+        print(f"Reference fit: median relative residual {np.median(events.residual[:num_test_events]):.2e}")
+
+    plotted = [j for j in range(num_params) if valid[:, j].sum() >= min_events]
+    skipped = [param_names[j].strip('$') for j in range(num_params) if j not in plotted]
+    if skipped:
+        print(f"Not plotted, fewer than {min_events} valid events: {', '.join(skipped)}")
+    if not plotted:
+        return
+
+    # Separate figures if some parameters have exact-only truths and others reference-only truths
     print("\nGenerating P-P plot...")
-    plt.figure(figsize=(8, 8))
-    
-    # Theoretical cumulative values
-    theoretical_cdf = np.linspace(0, 1, num_test_events)
-
-    # Confidence intervals for 1-sigma, 2-sigma, and 3-sigma
-    for ci, alpha, color in zip([0.68, 0.95, 0.997], [0.3, 0.2, 0.1], ['gray', 'lightgray', 'whitesmoke']):
-        lower = binom.ppf((1 - ci) / 2, num_test_events, theoretical_cdf) / num_test_events
-        upper = binom.ppf(1 - (1 - ci) / 2, num_test_events, theoretical_cdf) / num_test_events
-        plt.fill_between(theoretical_cdf, lower, upper, color=color, alpha=alpha)
-
-    plt.plot([0, 1], [0, 1], color='black', linestyle='--', linewidth=1.5)  # Diagonal line
-
-    # Parameter empirical CDFs
-    colors = plt.cm.tab20(np.arange(num_params) % 20)
-    for j in range(num_params):
-        sorted_percentiles = np.sort(percentiles[:, j])
-        
-        # Kolmogorov-Smirnov against a Uniform(0,1) distribution
-        ks_stat = ks_1samp(percentiles[:, j], uniform(0, 1).cdf)
-        p_val = ks_stat.pvalue
-        
-        label_with_pval = f"{param_names[j]} (p={p_val:.3f})"
-        
-        plt.plot(theoretical_cdf, sorted_percentiles, label=label_with_pval, color=colors[j], linewidth=1.8)
-
-    plt.xlabel('p')
-    plt.ylabel('CDF(p)')
-    plt.title(f'P-P Calibration Plot ($N={num_test_events}$ Test Events)')
-    plt.xlim([0, 1])
-    plt.ylim([0, 1])
-    plt.legend(loc='upper left', fontsize=9)
-    
-    pp_path = os.path.join(diagnostics_dir, "pp_plot.png")
-    plt.savefig(pp_path, dpi=300, bbox_inches='tight')
-    print(f"P-P Plot successfully saved to: '{pp_path}'")
+    exact_only = [j for j in plotted if not reference[:, j].any()]
+    reference_only = [j for j in plotted if not exact[:, j].any()]
+    if exact_only and reference_only:
+        with_exact = [j for j in plotted if j not in reference_only]
+        plot_pp(percentiles, valid, param_names, with_exact, 'P-P Plot, Exact Values',
+                os.path.join(diagnostics_dir, "pp_plot_exact.png"))
+        plot_pp(percentiles, valid, param_names, reference_only, 'P-P Plot, Reference Values',
+                os.path.join(diagnostics_dir, "pp_plot_reference.png"))
+    else:
+        plot_pp(percentiles, valid, param_names, plotted, 'P-P Calibration Plot',
+                os.path.join(diagnostics_dir, "pp_plot.png"))
     plt.show()
 
 

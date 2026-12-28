@@ -2,6 +2,7 @@ import sys
 from pathlib import Path
 
 import torch
+import numpy as np
 
 project_root = str(Path(__file__).resolve().parent.parent)
 if project_root not in sys.path:
@@ -20,7 +21,6 @@ def get_gpu_noise_and_whiten(hp, hx, F_plus, F_cross, whitener):
     - F_plus: plus antenna pattern. Tensor of shape [batch_size, n_det, 1].
     - F_cross: cross antenna pattern. Tensor of shape [batch_size, n_det, 1].
     - whitener: Whitener built for detectors.
-    - scale: signal scaling factor.
 
     Returns:
     - network_input: Whitened noisy signal. Tensor of shape [batch_size, n_det, seq_len].
@@ -33,11 +33,29 @@ def get_gpu_noise_and_whiten(hp, hx, F_plus, F_cross, whitener):
 
     return network_input, snr_net
 
+def extrinsic_context(ra, dec, psi, gps, dist, first_sample, ext_priors):
+    '''
+    Provides the context of the extrinsic parameters normalised to [0, 1] by their prior bounds, and the
+    position of the first sample of each detector after its start time.
+
+    Parameters:
+    - ra, dec, psi, gps, dist: Extrinsic parameters (shape: [batch_size]).
+    - first_sample: First sample of each detector after start time (shape: [batch_size, n_det]).
+    - ext_priors: Configuration block with extrinsic prior bounds.
+
+    Returns:
+    - Context array (shape: [batch_size, 5 + n_det]).
+    '''
+    columns = []
+    for value, key in ((ra, 'ra'), (dec, 'dec'), (psi, 'psi'), (gps, 'gps'), (dist, 'distance')):
+        low, high = ext_priors[f'{key}_min'], ext_priors[f'{key}_max']
+        columns.append((value - low) / (high - low + 1e-8))
+    return np.column_stack(columns + [first_sample])
+
 
 ''' QUICK TEST '''
 
 if __name__ == "__main__":
-    import numpy as np
     from physics.detector import VectorisedDetectorProjector, segment_times
     from physics.waveform import qnm_frequencies, ringdown_polarisations
     from physics.whitening import Whitener
@@ -59,7 +77,7 @@ if __name__ == "__main__":
     F_plus = torch.tensor(F_p.T, dtype=torch.float32, device=device).unsqueeze(-1)
     F_cross = torch.tensor(F_c.T, dtype=torch.float32, device=device).unsqueeze(-1)
 
-    # Same ringdown for both events, evaluated at times of each detector
+    # Same ringdown for both events, evaluated at times each detector
     qnm_freqs = torch.tensor(np.array([qnm_frequencies(65.0, 0.7, [(2, 2, 0), (2, 2, 1)])] * 2),
                              dtype=torch.float32, device=device)
     amplitudes = torch.tensor([[1.0, 0.5, 0.8, -0.2, 0.5, 0.2, 0.4, -0.1]] * 2, device=device)

@@ -13,7 +13,7 @@ from models.flow import RingdownPosterior
 from physics.detector import VectorisedDetectorProjector, segment_times
 from physics.waveform import read_modes, param_dim, ringdown_polarisations
 from utils.parser import load_config
-from physics.transforms import get_gpu_noise_and_whiten
+from physics.transforms import get_gpu_noise_and_whiten, extrinsic_context
 from physics.whitening import Whitener
 import argparse
 
@@ -153,20 +153,15 @@ def train():
                 F_plus = torch.tensor(F_p.T, dtype=torch.float32, device=device).unsqueeze(-1)
                 F_cross = torch.tensor(F_c.T, dtype=torch.float32, device=device).unsqueeze(-1)
                 
-                # Normalise extrinsic parameters to [0, 1].
-                ra_norm = (ra - ext_priors['ra_min']) / (ext_priors['ra_max'] - ext_priors['ra_min'] + 1e-8)
-                dec_norm = (dec - ext_priors['dec_min']) / (ext_priors['dec_max'] - ext_priors['dec_min'] + 1e-8)
-                psi_norm = (psi - ext_priors['psi_min']) / (ext_priors['psi_max'] - ext_priors['psi_min'] + 1e-8)
-                gps_norm = (gps - ext_priors['gps_min']) / (ext_priors['gps_max'] - ext_priors['gps_min'] + 1e-8)
-                dist_norm = (dist - ext_priors['distance_min']) / (ext_priors['distance_max'] - ext_priors['distance_min'] + 1e-8)
-
-                extrinsic_params = torch.tensor(np.column_stack((ra_norm, dec_norm, psi_norm, gps_norm, dist_norm, tau[:, :, 0] * sample_rate)), dtype=torch.float32, device=device)
+                # Extrinsic parameters normalised to [0, 1] and first sample each detector after start time
+                context = extrinsic_context(ra, dec, psi, gps, dist, tau[:, :, 0] * sample_rate, ext_priors)
+                extrinsic_params = torch.tensor(context, dtype=torch.float32, device=device)
 
                 qnm_b = qnm_b.float().to(device)
                 targets = targets.float().to(device)
                 tau = torch.tensor(tau, dtype=torch.float32, device=device)
 
-                # Polarisations evaluated at the sample times of each detector
+                # Polarisations evaluated at sample times each detector
                 hp_b, hx_b = ringdown_polarisations(tau, qnm_b, targets[:, 2:])
                 
                 signals, snr = get_gpu_noise_and_whiten(hp_b, hx_b, F_plus, F_cross, whitener)
@@ -204,20 +199,15 @@ def train():
                     F_plus = torch.tensor(F_p.T, dtype=torch.float32, device=device).unsqueeze(-1)
                     F_cross = torch.tensor(F_c.T, dtype=torch.float32, device=device).unsqueeze(-1)
                     
-                    # Normalise extrinsic parameters to [0, 1].
-                    ra_norm = (ra - ext_priors['ra_min']) / (ext_priors['ra_max'] - ext_priors['ra_min'] + 1e-8)
-                    dec_norm = (dec - ext_priors['dec_min']) / (ext_priors['dec_max'] - ext_priors['dec_min'] + 1e-8)
-                    psi_norm = (psi - ext_priors['psi_min']) / (ext_priors['psi_max'] - ext_priors['psi_min'] + 1e-8)
-                    gps_norm = (gps - ext_priors['gps_min']) / (ext_priors['gps_max'] - ext_priors['gps_min'] + 1e-8)
-                    dist_norm = (dist - ext_priors['distance_min']) / (ext_priors['distance_max'] - ext_priors['distance_min'] + 1e-8)
-    
-                    extrinsic_params = torch.tensor(np.column_stack((ra_norm, dec_norm, psi_norm, gps_norm, dist_norm, tau[:, :, 0] * sample_rate)), dtype=torch.float32, device=device)
+                    # Extrinsic parameters normalised to [0, 1] and first sample each detector after start time
+                    context = extrinsic_context(ra, dec, psi, gps, dist, tau[:, :, 0] * sample_rate, ext_priors)
+                    extrinsic_params = torch.tensor(context, dtype=torch.float32, device=device)
 
                     qnm_b = qnm_b.float().to(device)
                     targets = targets.float().to(device)
                     tau = torch.tensor(tau, dtype=torch.float32, device=device)
 
-                    # Polarisations evaluated at the sample times of each detector
+                    # Polarisations evaluated at sample times each detector
                     hp_b, hx_b = ringdown_polarisations(tau, qnm_b, targets[:, 2:])
                     
                     signals, _ = get_gpu_noise_and_whiten(hp_b, hx_b, F_plus, F_cross, whitener)
